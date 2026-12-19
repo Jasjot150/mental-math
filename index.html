@@ -51,6 +51,9 @@ th{color:var(--dim);font-weight:500;font-size:.8rem}
 .num{text-align:right;font-family:var(--mono);white-space:nowrap}
 .btnrow{display:flex;gap:10px;flex-wrap:wrap;margin-top:14px}
 .empty{color:var(--faint);padding:18px 0;text-align:center}
+.field{font:inherit;font-size:16px;color:var(--text);background:var(--bg);border:1px solid var(--line);border-radius:10px;padding:10px 12px;min-width:0;flex:1;width:100%}
+.field:focus{outline:none;border-color:var(--acc)}
+.row2{display:flex;gap:8px}
 .warnbox{border:1px solid var(--warn);color:var(--warn);border-radius:10px;padding:10px 12px;margin:12px 0;font-size:.9rem}
 /* ---- test screen ---- */
 .test{display:flex;flex-direction:column;min-height:calc(100dvh - 40px)}
@@ -704,6 +707,7 @@ function recordAnswer(q, r, ms) {
   answers.push([Date.now(), CAT_IDX[q.cat], q.type, q.level, r, Math.round(ms)]);
   const st = core.levels[q.cat];
   st.win.push([r === 1 ? 1 : 0, Math.round(ms)]);
+  st.ts = Date.now();   // newest change wins when syncing
   if (st.win.length > CONFIG.window) st.win.splice(0, st.win.length - CONFIG.window);
   if (!run.locked.has(q.cat)) {
     const to = evalLevel(q.cat);
@@ -745,6 +749,150 @@ function calcStreak() {
 /* ==========================================================================
    6. SESSION ENGINE
    ========================================================================== */
+/* ==========================================================================
+   5b. SYNC  (private GitHub Gist; token stays in this browser only)
+   Each device pulls the gist, merges it with local data, and pushes the
+   result. Answers and sessions are unioned; each category's level comes
+   from whichever device changed it most recently.
+   ========================================================================== */
+const SYNC_KEY = K + '.sync';
+const GIST_FILE = 'mental-math-data.json';
+const GIST_DESC = 'Mental Math Trainer sync data (private)';
+const TOKEN_URL = 'https://github.com/settings/tokens/new?scopes=gist&description=Mental%20Math%20Trainer%20sync';
+let sync = {}, syncBusy = false;
+function loadSync() { try { sync = JSON.parse(localStorage.getItem(SYNC_KEY) || 'null') || {}; } catch (e) { sync = {}; } }
+function saveSync() { try { localStorage.setItem(SYNC_KEY, JSON.stringify(sync)); } catch (e) { /* storage blocked */ } }
+async function gh(path, opts = {}, token = sync.token) {
+  const headers = { Accept: 'application/vnd.github+json', Authorization: 'Bearer ' + token, 'X-GitHub-Api-Version': '2022-11-28' };
+  if (opts.body) headers['Content-Type'] = 'application/json';
+  let res;
+  try { res = await fetch('https://api.github.com' + path, { ...opts, headers, cache: 'no-store' }); }
+  catch (e) { throw Object.assign(new Error('Offline or GitHub unreachable. Will retry next time.'), { status: 0 }); }
+  if (!res.ok) {
+    const msg = res.status === 401 ? 'GitHub rejected the token (expired or revoked). Disconnect and connect a new one.'
+      : res.status === 403 || res.status === 404 ? 'GitHub refused access. The token needs the "gist" permission.'
+      : `GitHub error ${res.status}.`;
+    throw Object.assign(new Error(msg), { status: res.status });
+  }
+  return res.status === 204 ? null : res.json();
+}
+const snapshot = () => ({ app: 'mental-math-trainer', v: 1, saved: new Date().toISOString(), core, answers });
+/** Merge a remote snapshot into local data. Returns true if anything local changed. */
+function mergeData(remote) {
+  if (!remote || remote.app !== 'mental-math-trainer' || !remote.core) return false;
+  const rc = normalizeCore(remote.core);
+  let changed = false;
+  // Multiset union: identical rows can legitimately repeat, so compare counts, not just presence
+  const ak = a => a.slice(0, 6).join('|');
+  const have = new Map();
+  for (const a of answers) have.set(ak(a), (have.get(ak(a)) || 0) + 1);
+  const seenR = new Map();
+  for (const a of remote.answers || []) {
+    if (!Array.isArray(a) || a.length < 6) continue;
+    const k = ak(a), n = (seenR.get(k) || 0) + 1; seenR.set(k, n);
+    if (n > (have.get(k) || 0)) { answers.push(a); have.set(k, n); changed = true; }
+  }
+  if (changed) answers.sort((x, y) => x[0] - y[0]);
+  const sk = s => `${s.t}|${s.kind}`;
+  const seenS = new Set(core.sessions.map(sk));
+  for (const s of rc.sessions) if (s && !seenS.has(sk(s))) { core.sessions.push(s); seenS.add(sk(s)); changed = true; }
+  core.sessions.sort((a, b) => a.t - b.t);
+  for (const c of CATS) {
+    const l = core.levels[c.id], r = rc.levels[c.id];
+    if ((r.ts || 0) > (l.ts || 0)) { core.levels[c.id] = r; changed = true; }
+  }
+  return changed;
+}
+const midTest = () => !!(run && run.phases[run.pi]);   // a session is in progress (incl. between phases)
+async function syncNow({ overwrite = false } = {}) {
+  if (!sync.token || syncBusy || midTest()) return;
+  syncBusy = true; renderSyncStatus();
+  let changed = false;
+  try {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        if (!sync.gistId) await findOrCreateGist();
+        if (!overwrite) {
+          const g = await gh('/gists/' + sync.gistId);
+          const f = g.files && g.files[GIST_FILE];
+          if (f) {
+            const text = f.truncated ? await fetch(f.raw_url, { cache: 'no-store' }).then(r => r.text()) : f.content;
+            if (text && text.trim()) changed = mergeData(JSON.parse(text));
+          }
+          if (changed) saveAll();
+        }
+        await gh('/gists/' + sync.gistId, { method: 'PATCH', body: JSON.stringify({ files: { [GIST_FILE]: { content: JSON.stringify(snapshot()) } } }) });
+        break;
+      } catch (e) {
+        if (e.status === 404 && sync.gistId && attempt === 0) { sync.gistId = null; continue; }  // gist deleted: make a new one
+        throw e;
+      }
+    }
+    sync.last = Date.now(); sync.error = null;
+  } catch (e) { sync.error = e.message; }
+  syncBusy = false; saveSync(); renderSyncStatus();
+  if (changed && !midTest() && UI.view === 'home') showHome();
+  if (changed && !midTest() && UI.view === 'stats') showStats();
+}
+async function findOrCreateGist() {
+  for (let page = 1; page <= 10; page++) {
+    const list = await gh(`/gists?per_page=100&page=${page}`);
+    const hit = list.find(g => g.files && g.files[GIST_FILE]);
+    if (hit) { sync.gistId = hit.id; return; }
+    if (list.length < 100) break;
+  }
+  const g = await gh('/gists', { method: 'POST', body: JSON.stringify({ description: GIST_DESC, public: false, files: { [GIST_FILE]: { content: JSON.stringify(snapshot()) } } }) });
+  sync.gistId = g.id;
+}
+/** Accepts a bare token or a setup link containing #connect=<token>. */
+async function connectSync(raw) {
+  const m = /#connect=([^&\s]+)/.exec(raw || '');
+  const token = (m ? decodeURIComponent(m[1]) : String(raw || '')).trim();
+  if (!token) throw new Error('Paste your GitHub token (or a setup link) first.');
+  let user;
+  try { user = await gh('/user', {}, token); }
+  catch (e) { throw e.status === 401 ? new Error("GitHub didn't accept that token. Make sure you copied all of it.") : e; }
+  sync = { token, login: user.login };
+  saveSync();
+  await syncNow();
+  if (sync.error) throw new Error(sync.error);
+}
+function disconnectSync() { sync = {}; saveSync(); }
+function ago(t) {
+  const s = Math.round((Date.now() - t) / 1000);
+  return s < 45 ? 'just now' : s < 3600 ? Math.round(s / 60) + ' min ago' : s < 86400 ? Math.round(s / 3600) + ' h ago' : Math.round(s / 86400) + ' d ago';
+}
+function syncStatusText() {
+  if (!sync.token) return '';
+  if (syncBusy) return '☁ Syncing…';
+  if (sync.error) return '⚠ Sync failed: ' + sync.error;
+  return sync.last ? `☁ Synced ${ago(sync.last)}` : '☁ Not synced yet';
+}
+function renderSyncStatus() {
+  if (typeof document === 'undefined') return;
+  document.querySelectorAll('[data-sync-status]').forEach(el => { el.textContent = syncStatusText(); el.classList.toggle('warn', !!sync.error && !syncBusy); });
+}
+function syncCardHTML() {
+  if (!sync.token) return `<div class="card">
+    <p style="margin-top:0">Keep levels and history the same on your phone and laptop. Data is saved to a private gist on your own GitHub account.</p>
+    <ol class="small dim" style="padding-left:1.2em;margin:0 0 12px">
+      <li><a href="${TOKEN_URL}" target="_blank" rel="noopener">Create a GitHub token</a>. The "gist" box is already ticked. Set <b>Expiration</b> to "No expiration" (or a year), click <b>Generate token</b>, then copy it.</li>
+      <li>Paste it here and press Connect. On another device, paste the same token or a setup link from a connected device.</li>
+    </ol>
+    <div class="row2"><input id="tokIn" class="field" type="password" placeholder="Paste token or setup link" autocomplete="off" spellcheck="false"><button class="primary" data-act="connect">Connect</button></div>
+    <p id="syncMsg" class="small"></p></div>`;
+  return `<div class="card">
+    <p style="margin-top:0">Connected to GitHub as <b>@${esc(sync.login || '?')}</b>. <span data-sync-status>${esc(syncStatusText())}</span></p>
+    <div class="btnrow" style="margin-top:0"><button data-act="syncnow">Sync now</button><button data-act="setuplink">Copy setup link for another device</button><button data-act="disconnect" class="danger">Disconnect</button></div>
+    <p id="syncMsg" class="small dim">Syncs when the app opens and after every session. The setup link contains your token, so send it only to yourself.</p></div>`;
+}
+async function copySetupLink() {
+  const url = location.href.split('#')[0] + '#connect=' + encodeURIComponent(sync.token);
+  const msg = $('#syncMsg');
+  try { await navigator.clipboard.writeText(url); msg.className = 'small good'; msg.textContent = 'Setup link copied. Open it (or paste it into the box under Stats → Sync) on your other device.'; }
+  catch (e) { msg.className = 'small'; msg.innerHTML = 'Copy this link: <input class="field" readonly value="' + esc(url) + '" onclick="this.select()">'; }
+}
+
 let run = null, timerId = null, flashId = null;
 const cur = () => run.phases[run.pi];
 function stopTimer() { if (timerId) { clearInterval(timerId); timerId = null; } }
@@ -878,7 +1026,7 @@ function wireTest() {
 function quitRun() {
   const ph = cur();
   if (!confirm('Quit this session? Answers so far still count toward your levels.')) { if (run.q && run.q.kind !== 'mc') $('#ans').focus(); return; }
-  stopTimer(); if (ph) ph.done = true; run.q = null; saveAll(); run = null; showHome();
+  stopTimer(); if (ph) ph.done = true; run.q = null; saveAll(); run = null; showHome(); syncNow();
 }
 function endPhase() {
   stopTimer();
@@ -911,6 +1059,7 @@ function finishRun() {
   core.sessions.push(rec);
   saveAll();
   showResults(rec);
+  syncNow();
 }
 
 /* ==========================================================================
@@ -921,7 +1070,7 @@ const UI = { onKey: null, actions: {} };
 function setScreen(html, o = {}) {
   stopTimer();
   document.getElementById('app').innerHTML = html;
-  UI.onKey = o.onKey || null; UI.actions = o.actions || {};
+  UI.onKey = o.onKey || null; UI.actions = o.actions || {}; UI.view = o.view || '';
   window.scrollTo(0, 0);
 }
 const kbd = k => `<span class="k">${k}</span>`;
@@ -946,6 +1095,7 @@ function showHome() {
   }).join('');
   setScreen(`
     <div class="top"><h1>Mental Math</h1><span class="pill">🔥 ${streak}-day streak</span></div>
+    ${sync.token ? `<div class="small dim" data-sync-status style="margin-top:4px">${esc(syncStatusText())}</div>` : ''}
     ${storageOK ? '' : '<div class="warnbox">Saving to this browser failed (private mode or storage full). Export your data from Stats.</div>'}
     <div class="menu">
       <button data-act="daily" class="${doneToday ? '' : 'primary'}"><div><div class="t">Daily session ${doneToday ? '<span class="good">✓ done today</span>' : ''}</div>
@@ -959,6 +1109,7 @@ function showHome() {
   `, {
     onKey: e => { const m = { 1: startDaily, 2: showFreeSetup, 3: startZetamac, 4: showStats }[e.key]; if (m) { e.preventDefault(); m(); } },
     actions: { daily: startDaily, free: showFreeSetup, zet: startZetamac, stats: showStats },
+    view: 'home',
   });
 }
 
@@ -1185,8 +1336,10 @@ function showStats() {
     <div class="tablewrap"><table><tr><th>Category</th><th class="num">Level</th><th class="num">Acc 7d</th><th class="num">Median 7d</th><th>Accuracy, 14 days</th><th>Median time, 14 days</th></tr>${catRows}</table></div>
     <h2>Slowest 10 question types <span class="faint">(last 30 days, median of correct answers)</span></h2>
     ${slow.length ? `<div class="tablewrap"><table><tr><th></th><th>Type</th><th>Category</th><th class="num">Median</th><th class="num">Acc</th><th class="num">n</th></tr>${slowRows}</table></div>` : '<div class="empty">Need at least 5 correct answers of a type.</div>'}
+    <h2>Sync across devices</h2>
+    ${syncCardHTML()}
     <h2>Data</h2>
-    <p class="dim small">Everything is stored in this browser. Export a backup now and then; import replaces all current data.</p>
+    <p class="dim small">Stored in this browser${sync.token ? ' and synced to your GitHub gist' : ''}. Export a backup now and then; import replaces all current data${sync.token ? ' (including the synced copy)' : ''}.</p>
     <div class="btnrow">
       <button data-act="export">Export JSON</button>
       <button data-act="import">Import JSON</button>
@@ -1196,8 +1349,22 @@ function showStats() {
     <input id="impFile" type="file" accept="application/json,.json" hidden>
     <p id="dataMsg" class="small"></p>`, {
     onKey: e => { if (e.key === 'Escape') { e.preventDefault(); showHome(); } },
-    actions: { home: showHome, export: exportData, import: () => $('#impFile').click(), reset: resetData, selftest: () => { location.hash = 'selftest'; } },
+    actions: {
+      home: showHome, export: exportData, import: () => $('#impFile').click(), reset: resetData, selftest: () => { location.hash = 'selftest'; },
+      connect: async () => {
+        const msg = $('#syncMsg'), raw = $('#tokIn').value;
+        msg.className = 'small dim'; msg.textContent = 'Connecting to GitHub…';
+        try { await connectSync(raw); showStats(); const m = $('#syncMsg'); m.className = 'small good'; m.textContent = 'Connected and synced.'; }
+        catch (e) { disconnectSync(); const m = $('#syncMsg'); if (m) { m.className = 'small bad'; m.textContent = e.message; } }
+      },
+      syncnow: async () => { await syncNow(); if (UI.view === 'stats') { const m = $('#syncMsg'); if (m && !sync.error) { m.className = 'small good'; m.textContent = 'Synced.'; } } },
+      setuplink: copySetupLink,
+      disconnect: () => { if (confirm('Disconnect sync on this device? Your data stays here and in the gist.')) { disconnectSync(); showStats(); } },
+    },
+    view: 'stats',
   });
+  const tokIn = $('#tokIn');
+  if (tokIn) tokIn.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); UI.actions.connect(); } });
   $('#impFile').addEventListener('change', importData);
 }
 function exportData() {
@@ -1215,12 +1382,15 @@ function importData(e) {
     if (!confirm(`Replace all current data with this backup (${d.answers.length} answers, ${(d.core.sessions || []).length} sessions)?`)) return;
     core = normalizeCore(d.core); answers = d.answers.filter(a => Array.isArray(a) && a.length >= 6); saveAll();
     showStats(); const m = $('#dataMsg'); m.textContent = 'Backup imported.'; m.className = 'small good';
+    syncNow({ overwrite: true });
   });
 }
 function resetData() {
-  if (!confirm('Delete ALL progress, levels and history from this browser? Export first if you want a backup.')) return;
+  const where = sync.token ? 'this browser AND your synced copy on GitHub (all devices)' : 'this browser';
+  if (!confirm(`Delete ALL progress, levels and history from ${where}? Export first if you want a backup.`)) return;
   if (!confirm('Really delete everything? This cannot be undone.')) return;
   core = freshCore(); answers = []; saveAll(); showHome();
+  syncNow({ overwrite: true });
 }
 
 /* ==========================================================================
@@ -1379,7 +1549,22 @@ function showSelfTest() {
 /* ==========================================================================
    9. BOOT
    ========================================================================== */
-function route() { if (location.hash === '#selftest') showSelfTest(); else if (!run) showHome(); }
+function route() {
+  if (location.hash.startsWith('#connect=')) return connectFromLink();
+  if (location.hash === '#selftest') showSelfTest(); else if (!midTest()) showHome();
+}
+/** Setup link from another device: ...#connect=<token>. The token is removed from the address bar at once. */
+function connectFromLink() {
+  const hash = location.hash;
+  history.replaceState(null, '', location.pathname + location.search);
+  if (midTest()) return;
+  showStats();
+  const say = (cls, text) => { const m = $('#syncMsg'); if (m) { m.className = 'small ' + cls; m.textContent = text; } };
+  say('dim', 'Connecting with the setup link…');
+  connectSync(hash)
+    .then(() => { showStats(); say('good', 'Connected and synced. This device now shares your progress.'); })
+    .catch(e => { disconnectSync(); showStats(); say('bad', e.message); });
+}
 if (typeof document !== 'undefined') {
   loadAll();
   document.addEventListener('keydown', e => { if (UI.onKey) UI.onKey(e); });
@@ -1388,8 +1573,14 @@ if (typeof document !== 'undefined') {
   });
   window.addEventListener('hashchange', route);
   window.addEventListener('pagehide', saveAll);
-  document.addEventListener('visibilitychange', () => { if (document.hidden) saveAll(); });
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) saveAll();
+    else if (sync.token && (!sync.last || Date.now() - sync.last > 5 * 60e3)) syncNow();   // reopened later: pull
+  });
+  loadSync();
+  const viaSetupLink = location.hash.startsWith('#connect=');
   route();
+  if (!viaSetupLink && sync.token) syncNow();
   if ('serviceWorker' in navigator && location.protocol.startsWith('http')) navigator.serviceWorker.register('sw.js').catch(() => {});
 }
 </script>
