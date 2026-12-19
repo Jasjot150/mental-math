@@ -71,6 +71,20 @@ th{color:var(--dim);font-weight:500;font-size:.8rem}
 .ctrls{display:flex;gap:10px;justify-content:center;margin-top:16px}
 .ctrls button{min-width:72px}
 .quit{margin:auto auto 0;background:none!important;border:none;color:var(--faint);font-size:.85rem;padding-top:28px}
+/* ---- on-screen keypad (touch) ---- */
+.kp{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;width:100%;max-width:460px;margin:auto auto 0;padding-top:14px}
+.kp button{font-family:var(--mono);font-size:1.7rem;padding:0;height:clamp(50px,8.5dvh,66px);border-radius:12px;user-select:none;-webkit-user-select:none}
+.kp button:active{background:var(--line)}
+.kp .fn{font-family:inherit;font-size:1.05rem;color:var(--dim)}
+.kp .primary{font-family:inherit;font-size:1.15rem}
+.kp .wide{grid-column:span 2}
+.kp .blank{visibility:hidden}
+.test.touch{min-height:calc(100dvh - 30px);user-select:none;-webkit-user-select:none}
+.test.touch .ctrls{display:none}
+.test.touch .qbox{margin:3vh 0 12px}
+.test.touch .ans{caret-color:transparent}
+.test.touch .quit{margin:8px auto 0;padding:6px 0 env(safe-area-inset-bottom)}
+.test.touch .mc{margin-bottom:auto}
 /* ---- ready / results ---- */
 .center{text-align:center}
 .big{font-family:var(--mono);font-size:4rem;line-height:1.1;margin:.15em 0}
@@ -127,6 +141,7 @@ const CONFIG = {
   estShortcutTrapsFrom: 6,   // level at which distractors land on common-shortcut answers
   autoAdvanceInt: false,     // true = jump to next question as soon as an integer answer is correct
   autoAdvanceDecimal: false, // same for decimal answers (false = always press Enter to submit)
+  keypad: 'auto',            // on-screen number pad: 'auto' (touch screens), 'on', or 'off'
   uniqueTries: 60,
   maxAnswersStored: 40000,
   flashMs: 220,
@@ -778,10 +793,12 @@ function nextQuestion() {
   const inp = $('#ans'), mc = $('#mc');
   if (q.kind === 'mc') {
     $('#inWrap').hidden = true; mc.hidden = false; $('#bSign').hidden = true; $('#bGo').hidden = true;
+    if ($('#kp')) $('#kp').hidden = true;
     mc.innerHTML = q.options.map((o, i) => `<button data-act="mc" data-i="${i}"><span class="k">${i + 1}</span>${esc(o)}</button>`).join('');
     inp.blur();
   } else {
     $('#inWrap').hidden = false; mc.hidden = true;
+    if ($('#kp')) $('#kp').hidden = false;
     const z = run.mode === 'zetamac';
     $('#bSign').hidden = z; $('#bGo').hidden = false;
     inp.value = ''; inp.focus();
@@ -834,7 +851,13 @@ function testKey(e) {
     else if (e.key === 'Enter') e.preventDefault();
     return;
   }
-  if (e.key === 'Enter') { e.preventDefault(); submitTyped(); }
+  if (e.key === 'Enter') { e.preventDefault(); submitTyped(); return; }
+  // keypad mode makes the box read-only; still accept a hardware keyboard
+  if ($('#kp')) {
+    if (/^[0-9.]$/.test(e.key)) { e.preventDefault(); keypadPress(e.key); }
+    else if (e.key === '-') { e.preventDefault(); keypadPress('sign'); }
+    else if (e.key === 'Backspace') { e.preventDefault(); keypadPress('back'); }
+  }
 }
 function wireTest() {
   const inp = $('#ans');
@@ -849,6 +872,7 @@ function wireTest() {
     go: () => { submitTyped(); if (run.q && run.q.kind !== 'mc') $('#ans').focus(); },
     sign: () => { const v = inp.value; inp.value = v.startsWith('-') ? v.slice(1) : '-' + v; inp.focus(); inp.dispatchEvent(new Event('input')); },
     quit: () => quitRun(),
+    kp: b => keypadPress(b.dataset.k),
   };
 }
 function quitRun() {
@@ -968,12 +992,41 @@ function showReady() {
   function skipWarm() { Object.assign(cur(), { items: [], done: true, skipped: true }); run.pi++; showReady(); }
 }
 
+/** On-screen keypad: on for touch screens (phones/tablets), off with a mouse. CONFIG.keypad overrides. */
+function useKeypad() {
+  if (CONFIG.keypad === 'on') return true;
+  if (CONFIG.keypad === 'off') return false;
+  return typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches;
+}
+function keypadHTML() {
+  const z = run.mode === 'zetamac';
+  const k = (key, label, cls = '') => `<button data-act="kp" data-k="${key}" class="${cls}" aria-label="${label}">${label}</button>`;
+  const blank = '<button class="blank" tabindex="-1" aria-hidden="true"></button>';
+  return `<div id="kp" class="kp">
+    ${k('7', '7')}${k('8', '8')}${k('9', '9')}${k('back', '⌫', 'fn')}
+    ${k('4', '4')}${k('5', '5')}${k('6', '6')}${z ? blank : k('sign', '±', 'fn')}
+    ${k('1', '1')}${k('2', '2')}${k('3', '3')}${z ? blank : k('skip', 'Skip', 'fn')}
+    ${k('.', '.')}${k('0', '0')}${k('enter', 'Enter', 'primary wide')}
+  </div>`;
+}
+function keypadPress(key) {
+  const inp = $('#ans'); if (!inp || !run || !run.q || run.q.kind === 'mc') return;
+  if (key === 'enter') return submitTyped();
+  if (key === 'skip') return answer(2, '');
+  if (key === 'back') inp.value = inp.value.slice(0, -1);
+  else if (key === 'sign') inp.value = inp.value.startsWith('-') ? inp.value.slice(1) : '-' + inp.value;
+  else if (inp.value.length < 14 && !(key === '.' && inp.value.includes('.'))) inp.value += key;
+  inp.dispatchEvent(new Event('input'));
+}
+
 function testHTML(ph) {
-  return `<div class="test">
+  const touch = useKeypad();
+  return `<div class="test${touch ? ' touch' : ''}">
     <div class="bar"><span id="tTimer">${Math.floor(ph.sec / 60)}:${pad2(ph.sec % 60)}</span><span id="tCount"></span><span id="tScore">0</span></div>
     <div class="phase">${esc(ph.label)}</div>
     <div id="qbox" class="qbox"><div id="qText" class="q"></div><div id="qHint" class="hint"></div></div>
-    <div id="inWrap"><input id="ans" class="ans" type="text" inputmode="decimal" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" enterkeyhint="done" aria-label="Answer"></div>
+    <div id="inWrap"><input id="ans" class="ans" type="text" ${touch ? 'readonly inputmode="none" tabindex="-1"' : 'inputmode="decimal"'} autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" enterkeyhint="done" aria-label="Answer"></div>
+    ${touch ? keypadHTML() : ''}
     <div id="mc" class="mc" hidden></div>
     <div class="ctrls">
       <button id="bSign" data-act="sign" title="Toggle minus sign">±</button>
