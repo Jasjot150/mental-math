@@ -88,6 +88,17 @@ th{color:var(--dim);font-weight:500;font-size:.8rem}
 .test.touch .ans{caret-color:transparent}
 .test.touch .quit{margin:8px auto 0;padding:6px 0 env(safe-area-inset-bottom)}
 .test.touch .mc{margin-bottom:auto}
+/* ---- question review ---- */
+.filters{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px}
+.filters button{padding:6px 12px;font-size:.85rem;border-radius:999px}
+.filters button.on{border-color:var(--acc);color:var(--acc)}
+.rv{display:flex;gap:10px;align-items:baseline;padding:9px 2px;border-bottom:1px solid var(--line)}
+.rv .no{color:var(--faint);font:.75rem var(--mono);min-width:1.9em;text-align:right}
+.rv .qq{flex:1;min-width:0;overflow-wrap:anywhere}
+.rv .aa{text-align:right;font-family:var(--mono);max-width:48%;overflow-wrap:anywhere}
+.rvh{color:var(--dim);font-size:.85rem;font-weight:600;margin:16px 0 2px}
+.past{display:grid;gap:8px}
+.past button{display:flex;justify-content:space-between;align-items:center;gap:12px;text-align:left}
 /* ---- ready / results ---- */
 .center{text-align:center}
 .big{font-family:var(--mono);font-size:4rem;line-height:1.1;margin:.15em 0}
@@ -147,6 +158,7 @@ const CONFIG = {
   keypad: 'auto',            // on-screen number pad: 'auto' (touch screens), 'on', or 'off'
   uniqueTries: 60,
   maxAnswersStored: 40000,
+  reviewSessions: 30,        // full question lists are kept for this many recent tests
   flashMs: 220,
 };
 
@@ -797,6 +809,7 @@ function mergeData(remote) {
   const seenS = new Set(core.sessions.map(sk));
   for (const s of rc.sessions) if (s && !seenS.has(sk(s))) { core.sessions.push(s); seenS.add(sk(s)); changed = true; }
   core.sessions.sort((a, b) => a.t - b.t);
+  pruneReviews();
   for (const c of CATS) {
     const l = core.levels[c.id], r = rc.levels[c.id];
     if ((r.ts || 0) > (l.ts || 0)) { core.levels[c.id] = r; changed = true; }
@@ -1048,6 +1061,15 @@ function summarize(items) {
   s.score = s.c - s.w; s.acc = s.c + s.w ? s.c / (s.c + s.w) : 0; s.avgMs = s.n ? s.tot / s.n : 0;
   return s;
 }
+/** Compact saved copy of every question. Row: [phaseIdx, catIdx|null, level, prompt, hint, given, answer, r, ms, options|0]. */
+function reviewRows(phases) {
+  return phases.flatMap((ph, pi) => (ph.items || []).map(({ q, r, ms, given }) =>
+    [pi, CAT_IDX[q.cat] ?? null, q.level || 0, q.prompt, q.kind === 'mc' ? '' : q.hint || '', String(given ?? ''), q.display, r, Math.round(ms), q.kind === 'mc' ? q.options : 0]));
+}
+/** Keep question lists only for the most recent tests so storage and sync stay small. */
+function pruneReviews() {
+  core.sessions.filter(s => s.qs).sort((a, b) => b.t - a.t).slice(CONFIG.reviewSessions).forEach(s => delete s.qs);
+}
 function finishRun() {
   const last = run.phases[run.phases.length - 1], sum = summarize(last.items);
   const rec = { t: Date.now(), date: todayStr(), kind: run.mode, score: run.mode === 'zetamac' ? last.score : sum.score,
@@ -1056,7 +1078,9 @@ function finishRun() {
     const w = run.phases[0];
     if (w.items && w.items.length) { const ws = summarize(w.items); rec.warm = { score: ws.score, n: ws.n, c: ws.c, w: ws.w }; }
   }
+  rec.qs = reviewRows(run.phases);
   core.sessions.push(rec);
+  pruneReviews();
   saveAll();
   showResults(rec);
   syncNow();
@@ -1188,6 +1212,48 @@ function testHTML(ph) {
   </div>`;
 }
 
+/* ---- question review (results screen and Stats > Past tests) ---- */
+const KIND_NAME = { daily: 'Daily session', free: 'Free practice', zetamac: 'Zetamac' };
+function reviewHTML(rec, filter = 'all') {
+  // "1530" and "1,530" (or ".5" and "0.5") are the same answer
+  const plain = s => { const t = String(s).replace(/[,%\s]/g, '').replace(/[−–]/g, '-'), n = Number(t); return t && !isNaN(n) ? String(n) : t; };
+  const rows = Array.isArray(rec.qs) ? rec.qs : [];
+  if (!rows.length) return '<div class="empty">No questions answered</div>';
+  const n = r => rows.filter(x => x[7] === r).length;
+  const tabs = [['all', 'All', rows.length], ['wrong', 'Wrong', n(0)], ['skip', 'Skipped', n(2)], ['right', 'Correct', n(1)], ['slow', 'Slowest first', null]]
+    .filter(t => rec.kind !== 'zetamac' || t[0] === 'all' || t[0] === 'slow');
+  const seen = {}, list = rows.map(x => ({ x, no: (seen[x[0]] = (seen[x[0]] || 0) + 1) }));
+  const row = ({ x, no }) => {
+    const [pi, ci, lv, prompt, hint, given, ans, r, ms, opts] = x;
+    const sub = [CATS[ci] ? `${CATS[ci].name} L${+lv}` : '', hint, Array.isArray(opts) ? 'options: ' + opts.join(' · ') : '', filter === 'slow' && rec.kind === 'daily' && pi === 0 ? 'warmup' : ''].filter(Boolean).join(' · ');
+    const you = r === 1 ? `<span class="good">✓ ${esc(String(given))}</span>${plain(given) !== plain(ans) ? `<div class="small dim">answer ${esc(String(ans))}</div>` : ''}`
+      : `<span class="${r === 0 ? 'bad' : 'dim'}">${r === 0 ? '✗ ' + esc(String(given)) : 'skipped'}</span><div class="good">= ${esc(String(ans))}</div>`;
+    return `<div class="rv"><span class="no">${no}</span><div class="qq"><span class="mono">${esc(String(prompt))}</span>${sub ? `<div class="faint small">${esc(sub)}</div>` : ''}</div><div class="aa">${you}<div class="faint small">${secs(+ms || 0)}</div></div></div>`;
+  };
+  let body;
+  if (filter === 'slow') body = list.sort((a, b) => b.x[8] - a.x[8]).map(row).join('');
+  else {
+    const want = { wrong: 0, right: 1, skip: 2 }[filter];
+    const show = list.filter(o => want === undefined || o.x[7] === want);
+    if (rec.kind === 'daily') body = [[1, 'Main test'], [0, 'Warmup']].map(([pi, name]) => { const l = show.filter(o => o.x[0] === pi); return l.length ? `<div class="rvh">${name}</div>` + l.map(row).join('') : ''; }).join('');
+    else body = show.map(row).join('');
+  }
+  return `<div class="filters">${tabs.map(([id, name, c]) => `<button data-act="rvf" data-f="${id}" class="${id === filter ? 'on' : ''}" aria-pressed="${id === filter}">${name}${c === null ? '' : ` (${c})`}</button>`).join('')}</div>${body || '<div class="empty">None in this test</div>'}`;
+}
+const reviewFilter = rec => b => { $('#review').innerHTML = reviewHTML(rec, b.dataset.f); };
+const pastTests = () => core.sessions.filter(s => Array.isArray(s.qs) && s.qs.length).sort((a, b) => b.t - a.t);
+const whenText = t => new Date(t).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+function showReview(rec) {
+  setScreen(`
+    <div class="top"><h1>${KIND_NAME[rec.kind] || 'Test'}</h1><button data-act="back">Back ${kbd('Esc')}</button></div>
+    <div class="dim small">${esc(whenText(rec.t))} · score ${+rec.score}</div>
+    <h2>Questions</h2><div id="review">${reviewHTML(rec)}</div>`, {
+    onKey: e => { if (e.key === 'Escape') { e.preventDefault(); showStats(); } },
+    actions: { back: showStats, rvf: reviewFilter(rec) },
+    view: 'review',
+  });
+}
+
 function showResults(rec) {
   const last = run.phases[run.phases.length - 1], sum = summarize(last.items);
   const zet = run.mode === 'zetamac';
@@ -1199,11 +1265,6 @@ function showResults(rec) {
     return `<tr><td>${c.name}</td><td class="num">L${lvl(c.id)}</td><td class="num">${p.n}</td><td class="num good">${p.c}</td><td class="num bad">${p.w}</td><td class="num">${p.sk}</td><td class="num">${pctS(p.c + p.w ? p.c / (p.c + p.w) : null)}</td><td class="num">${secs(p.tot / p.n)}</td></tr>`;
   }).join('');
   const changes = run.changes.map(ch => `<span class="chip ${ch.to > ch.from ? 'up' : 'down'}">${CAT[ch.cat].name}: L${ch.from} → L${ch.to} ${ch.to > ch.from ? '↑' : '↓'}</span>`).join('');
-  const misses = [];
-  run.phases.forEach(ph => (ph.items || []).forEach(it => { if (it.r !== 1) misses.push({ ph, it }); }));
-  const missRows = misses.map(({ ph, it }) => `<tr><td class="mono">${esc(it.q.prompt)}${it.q.hint && it.q.kind !== 'mc' ? ` <span class="faint small">(${esc(it.q.hint)})</span>` : ''}</td>
-      <td class="num ${it.r === 0 ? 'bad' : 'faint'}">${it.r === 2 ? 'skipped' : esc(it.given)}</td><td class="num good">${esc(it.q.display)}</td>
-      ${run.phases.length > 1 ? `<td class="faint small">${ph.id}</td>` : ''}</tr>`).join('');
   const ws = rec.warm;
   setScreen(`
     <div class="center" style="margin-top:4vh">
@@ -1221,8 +1282,7 @@ function showResults(rec) {
     ${zet ? '' : `<h2>By category${run.mode === 'daily' ? ' (main test)' : ''}</h2>
     <div class="tablewrap"><table><tr><th>Category</th><th class="num">Level</th><th class="num">Q</th><th class="num">✓</th><th class="num">✗</th><th class="num">Skip</th><th class="num">Acc</th><th class="num">Avg</th></tr>${perRows || '<tr><td colspan="8" class="empty">No questions answered</td></tr>'}</table></div>
     <h2>Level changes</h2>${changes ? `<div class="chips">${changes}</div>` : '<div class="faint small">No level changes this session.</div>'}`}
-    ${zet ? '' : `<h2>Wrong & skipped (${misses.length})</h2>
-    ${misses.length ? `<div class="tablewrap"><table><tr><th>Question</th><th class="num">You</th><th class="num">Answer</th>${run.phases.length > 1 ? '<th>Phase</th>' : ''}</tr>${missRows}</table></div>` : '<div class="good">Clean sheet.</div>'}`}
+    <h2>Questions</h2><div id="review">${reviewHTML(rec)}</div>
     <div class="btnrow" style="justify-content:center;margin-top:24px">
       <button class="primary" data-act="home">Home ${kbd('Enter')}</button>
       <button data-act="again">Again ${kbd('R')}</button>
@@ -1233,7 +1293,7 @@ function showResults(rec) {
       else if (e.key === 'r' || e.key === 'R') { e.preventDefault(); again(); }
       else if (e.key === 's' || e.key === 'S') { e.preventDefault(); showStats(); }
     },
-    actions: { home: showHome, again: () => again(), stats: showStats },
+    actions: { home: showHome, again: () => again(), stats: showStats, rvf: reviewFilter(rec) },
   });
   const mode = run.mode, freeCfg = [core.settings.freeCats, core.settings.freeMin];
   function again() { if (mode === 'daily') startDaily(); else if (mode === 'zetamac') startZetamac(); else startFree(freeCfg[0], freeCfg[1]); }
@@ -1289,7 +1349,8 @@ function spark(vals, lo, hi, color) {
   return `<svg width="${w}" height="${h}" viewBox="0 0 ${w} ${h}"><path d="${d}" fill="none" stroke="${color}" stroke-width="1.5"/>${dots}</svg>`;
 }
 
-function showStats() {
+function showStats(o) {
+  const past = pastTests(), pastAll = !!(o && o.pastAll);
   const dailies = core.sessions.filter(s => s.kind === 'daily');
   const zs = core.sessions.filter(s => s.kind === 'zetamac');
   const fmtD = s => s.date.slice(5);
@@ -1332,6 +1393,8 @@ function showStats() {
     </div>
     <h2>Daily 80-in-8 score</h2><div class="card">${lineChart(dailies.slice(-60).map(s => ({ y: s.score, label: fmtD(s) })))}</div>
     <h2>Zetamac score</h2><div class="card">${lineChart(zs.slice(-60).map(s => ({ y: s.score, label: fmtD(s) })))}</div>
+    <h2>Past tests <span class="faint">(last ${CONFIG.reviewSessions}, tap to see the questions)</span></h2>
+    ${past.length ? `<div class="past">${past.slice(0, pastAll ? past.length : 5).map(s => `<button data-act="review" data-t="${+s.t}" data-kind="${esc(s.kind)}"><span>${KIND_NAME[s.kind] || 'Test'}<span class="dim small"> · ${esc(whenText(s.t))}</span></span><span class="mono">${+s.score}</span></button>`).join('')}${past.length > 5 && !pastAll ? `<button data-act="pastall">Show all ${past.length}</button>` : ''}</div>` : '<div class="empty">Finish a test and its questions will be saved here.</div>'}
     <h2>Categories</h2>
     <div class="tablewrap"><table><tr><th>Category</th><th class="num">Level</th><th class="num">Acc 7d</th><th class="num">Median 7d</th><th>Accuracy, 14 days</th><th>Median time, 14 days</th></tr>${catRows}</table></div>
     <h2>Slowest 10 question types <span class="faint">(last 30 days, median of correct answers)</span></h2>
@@ -1350,6 +1413,8 @@ function showStats() {
     <p id="dataMsg" class="small"></p>`, {
     onKey: e => { if (e.key === 'Escape') { e.preventDefault(); showHome(); } },
     actions: {
+      review: b => { const s = past.find(x => x.t === +b.dataset.t && x.kind === b.dataset.kind); if (s) showReview(s); },
+      pastall: () => { const y = window.scrollY; showStats({ pastAll: true }); window.scrollTo(0, y); },
       home: showHome, export: exportData, import: () => $('#impFile').click(), reset: resetData, selftest: () => { location.hash = 'selftest'; },
       connect: async () => {
         const msg = $('#syncMsg'), raw = $('#tokIn').value;
